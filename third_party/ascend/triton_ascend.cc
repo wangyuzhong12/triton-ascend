@@ -306,15 +306,11 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
         });
 
   m.def("add_dynamic_cv_pipeline",
-        [](mlir::PassManager &pm, bool compileOn91095,
-           const std::string &planComputeBlockDump) {
+        [](mlir::PassManager &pm, bool compileOn91095) {
           AddDynamicCVPipelineOptions opts;
           opts.compileOn91095 = compileOn91095;
-          opts.planComputeBlockDump = planComputeBlockDump;
           pm.addPass(mlir::triton::createAddDynamicCVPipelinePass(opts));
-        },
-        py::arg("pm"), py::arg("compile_on_910_95"),
-        py::arg("plan_compute_block_dump") = "");
+        });
 
   m.def(
       "add_graph_optimize",
@@ -440,7 +436,6 @@ struct AscendCostModelRuntimeOptions {
   bool enableCostModelPipeline = false;
   std::string argBindings;
   std::string hardwareConfig;
-  std::string compileParams;
 };
 
 static void
@@ -448,6 +443,10 @@ parseAscendCostModelOptionString(const std::string &option,
                                  AscendCostModelRuntimeOptions &opts) {
   // Parse known keys while allowing commas inside values, e.g.
   // arg-bindings=arg8=256,arg9=80,arg10=32,pid_x=0
+  auto startsWith = [](const std::string &s, const std::string &p) {
+    return s.rfind(p, 0) == 0;
+  };
+
   auto trim = [](std::string v) {
     while (!v.empty() && (v.back() == ' ' || v.back() == ',')) {
       v.pop_back();
@@ -469,8 +468,7 @@ parseAscendCostModelOptionString(const std::string &option,
     size_t valueStart = keyPos + needle.size();
     size_t valueEnd = option.size();
 
-    const std::string keys[] = {"arg-bindings", "hardware-config",
-                                "compile-params"};
+    const std::string keys[] = {"arg-bindings", "hardware-config"};
     for (const auto &otherKey : keys) {
       if (otherKey == key) {
         continue;
@@ -492,6 +490,17 @@ parseAscendCostModelOptionString(const std::string &option,
     return trim(option.substr(valueStart, valueEnd - valueStart));
   };
 
+  // Fast path for single-key payloads passed as next argv token.
+  if (startsWith(option, "arg-bindings=")) {
+    opts.argBindings = trim(option.substr(std::string("arg-bindings=").size()));
+    return;
+  }
+  if (startsWith(option, "hardware-config=")) {
+    opts.hardwareConfig =
+        trim(option.substr(std::string("hardware-config=").size()));
+    return;
+  }
+
   auto argBindings = extractValue("arg-bindings");
   if (!argBindings.empty()) {
     opts.argBindings = argBindings;
@@ -499,10 +508,6 @@ parseAscendCostModelOptionString(const std::string &option,
   auto hardwareConfig = extractValue("hardware-config");
   if (!hardwareConfig.empty()) {
     opts.hardwareConfig = hardwareConfig;
-  }
-  auto compileParams = extractValue("compile-params");
-  if (!compileParams.empty()) {
-    opts.compileParams = compileParams;
   }
 }
 
@@ -545,8 +550,7 @@ parseAscendCostmodelArgs(const std::vector<std::string> &extraArgs) {
 }
 
 static double extractEstimatedTimeUs(mlir::ModuleOp module) {
-  const auto clock = module->getAttrOfType<mlir::FloatAttr>("ascend.clock_ghz");
-  const double cyclesPerUs = clock ? clock.getValueAsDouble() * 1000.0 : 1850.0;
+  constexpr double CYCLES_PER_US = 1850.0;
 
   auto getCycleAttr = [&](llvm::StringRef name) -> std::optional<int64_t> {
     if (auto attr = module->getAttrOfType<mlir::IntegerAttr>(name))
@@ -558,11 +562,11 @@ static double extractEstimatedTimeUs(mlir::ModuleOp module) {
   // callers looked for ascend.scheduled_cycles, so keep that first for
   // compatibility, then fall back to the weighted roofline summary.
   if (auto cycles = getCycleAttr("ascend.scheduled_cycles"))
-    return static_cast<double>(*cycles) / cyclesPerUs;
+    return static_cast<double>(*cycles) / CYCLES_PER_US;
   if (auto cycles = getCycleAttr("ascend.roofline_cycles"))
-    return static_cast<double>(*cycles) / cyclesPerUs;
+    return static_cast<double>(*cycles) / CYCLES_PER_US;
   if (auto cycles = getCycleAttr("ascend.simple_sum_cycles"))
-    return static_cast<double>(*cycles) / cyclesPerUs;
+    return static_cast<double>(*cycles) / CYCLES_PER_US;
 
   int64_t fallbackCycles = 0;
   module.walk([&](mlir::Operation *op) {
@@ -575,7 +579,7 @@ static double extractEstimatedTimeUs(mlir::ModuleOp module) {
       fallbackCycles += cyclesAttr.getInt() * multiplier;
     }
   });
-  return static_cast<double>(fallbackCycles) / cyclesPerUs;
+  return static_cast<double>(fallbackCycles) / CYCLES_PER_US;
 }
 } // namespace
 
@@ -634,7 +638,6 @@ runAscendCostModelInProcess(const std::string &mlirText,
     mlir::ascend::PipelineAnalysisPassOptions pipelineOpts;
     pipelineOpts.argBindingsStr = opts.argBindings;
     pipelineOpts.hardwareConfigPath = opts.hardwareConfig;
-    pipelineOpts.compileParamsStr = opts.compileParams;
     pm.addPass(mlir::ascend::createPipelineAnalysisPass(pipelineOpts));
   }
 
@@ -647,28 +650,6 @@ runAscendCostModelInProcess(const std::string &mlirText,
   os.setf(std::ios::fixed);
   os.precision(3);
   os << "Estimated Time: " << timeUs << " us\n";
-  if (!opts.compileParams.empty()) {
-    for (auto name : {"ascend.scheduled_cycles", "ascend.base_roofline_cycles",
-                      "ascend.cv_feature_mode", "ascend.tile_mix_net_delta_cycles",
-                      "ascend.workspace_multibuffer_model_valid",
-                      "ascend.workspace_multibuffer_slots",
-                      "ascend.workspace_multibuffer_family_count",
-                      "ascend.workspace_multibuffer_net_delta_cycles",
-                      "ascend.workspace_multibuffer_skip_reason",
-                      "ascend.dynamic_cv_eligible",
-                      "ascend.dynamic_cv_intra_cache_count",
-                      "ascend.dynamic_cv_inter_cache_count",
-                      "ascend.dynamic_cv_load_cache_count",
-                      "ascend.dynamic_cv_net_delta_cycles",
-                      "ascend.dynamic_cv_skip_reason"}) {
-      if (auto attr = module->getOperation()->getAttr(name)) {
-        std::string value;
-        llvm::raw_string_ostream stream(value);
-        attr.print(stream);
-        os << name << ' ' << stream.str() << '\n';
-      }
-    }
-  }
   return os.str();
 }
 #endif

@@ -543,7 +543,7 @@ def tla_to_ttadapter(mod, metadata, opt):
     return text
 
 
-def ttir_to_linalg(mod, metadata, opt, *, named_ops=True, plan_compute_block_dump=""):
+def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
     # use triton_adapter to lower Triton-MLIR to linalg
     # Get Triton-MLIR as string
     ttir_code = _serialize_module(mod, opt)
@@ -616,10 +616,7 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True, plan_compute_block_dum
             # `ssbuffer.insertionOptimization` attribute (set here) at run time.
             # Keep the existing default-on buffer insertion behavior.
             ascend.passes.ttir.set_enable_buffer_insert_optimization(mod)
-            if plan_compute_block_dump:
-                ascend.passes.ttir.add_dynamic_cv_pipeline(pm, compile_on_910_95, plan_compute_block_dump)
-            else:
-                ascend.passes.ttir.add_dynamic_cv_pipeline(pm, compile_on_910_95)
+            ascend.passes.ttir.add_dynamic_cv_pipeline(pm, compile_on_910_95)
 
         if AscendBackend.instrumentation:
             if _is_a5_target_arch(getattr(metadata.get("target"), "arch", None)):
@@ -2008,11 +2005,6 @@ class AscendBackend(BaseBackend):
             raise NotImplementedError(f"Backend '{self.target.backend}' is not supported. "
                                       "Please ensure the target backend is set to 'npu'.")
         return options
-
-    def prune_configs_by_costmodel(self, fn, configs, named_args, runtime_kwargs, policy):
-        from .runtime.costmodel_runtime import prune_configs_by_costmodel
-
-        return prune_configs_by_costmodel(self, fn, configs, named_args, runtime_kwargs, policy)
 
     def pack_metadata(self, metadata):
         # collect necessary metadata to launch kernels
