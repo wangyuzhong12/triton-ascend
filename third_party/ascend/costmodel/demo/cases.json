@@ -1,0 +1,138 @@
+{
+  "P09": {
+    "suite": "Q4",
+    "path": "customer_shape_autotune/test_fused_recurrent_delta_rule_bwd_kernel.py",
+    "kernel": "fused_recurrent_delta_rule_bwd_kernel",
+    "warps": 4,
+    "stages": 1,
+    "types": {
+      "T": "i32",
+      "beta": "*fp16",
+      "db": "*fp16",
+      "dh0": "*fp32",
+      "dht": "*fp32",
+      "dk": "*fp16",
+      "do": "*fp16",
+      "dq": "*fp16",
+      "dv": "*fp16",
+      "h0": "*fp32",
+      "k": "*fp16",
+      "q": "*fp16",
+      "scale": "fp32",
+      "v": "*fp16"
+    },
+    "constants": {
+      "B": 8,
+      "BK": 128,
+      "BV": 128,
+      "H": 16,
+      "IS_BETA_HEADWISE": false,
+      "IS_VARLEN": false,
+      "K": 128,
+      "NK": 1,
+      "USE_FINAL_STATE_GRADIENT": true,
+      "USE_INITIAL_STATE": true,
+      "V": 128,
+      "cu_seqlens": null
+    }
+  },
+  "P38": {
+    "suite": "Q4",
+    "path": "customer_shape_autotune/test__prefill_topk_from_score_kernel.py",
+    "kernel": "_prefill_topk_from_score_kernel",
+    "warps": 4,
+    "stages": 1,
+    "types": {
+      "block_size": "i32",
+      "max_seqblock_k": "i32",
+      "out_ptr": "*i32",
+      "score_ptr": "*fp32",
+      "seq_lens_ptr": "*i32",
+      "stride_o_h": "i32",
+      "stride_o_q": "i32",
+      "stride_s_h": "i32",
+      "stride_s_q": "i32",
+      "topk": "i32",
+      "total_q": "i32"
+    },
+    "constants": {
+      "BLOCK_SIZE_K": 256,
+      "BLOCK_SIZE_Q": 128,
+      "TOPK": 4,
+      "stride_o_t": 1,
+      "stride_s_k": 1
+    }
+  },
+  "H195": {
+    "suite": "Q3",
+    "path": "src/kernels/recsys_example/silu/silu.py",
+    "kernel": "_silu_forward",
+    "warps": 4,
+    "stages": 2,
+    "types": {
+      "input_ptr": "*fp16",
+      "output_ptr": "*fp16",
+      "x_size": "i32"
+    },
+    "constants": {
+      "x_block_size": 65536
+    }
+  },
+  "P196": {
+    "suite": "Q3",
+    "path": "src/kernels/recsys_example/silu/silu.py",
+    "kernel": "_silu_backward",
+    "warps": 4,
+    "stages": 2,
+    "types": {
+      "grad_input_ptr": "*fp16",
+      "grad_output_ptr": "*fp16",
+      "input_ptr": "*fp16",
+      "x_size": "i32"
+    },
+    "constants": {
+      "x_block_size": 32768
+    }
+  },
+  "Q023_03": {
+    "suite": "Q4",
+    "path": "customer_shape_autotune/test_chunk_fwd_kernel_o_npu_kernel.py",
+    "kernel": "chunk_fwd_kernel_o_npu_kernel",
+    "helpers": [
+      "exp",
+      "safe_exp"
+    ],
+    "warps": 4,
+    "stages": 2,
+    "cv": [
+      2,
+      2,
+      1,
+      0
+    ],
+    "preload": true,
+    "types": {
+      "T": "i32",
+      "chunk_offsets": "*i64",
+      "cu_seqlens": "*i64",
+      "g": "*fp32",
+      "h": "*bf16",
+      "k": "*bf16",
+      "o": "*bf16",
+      "q": "*bf16",
+      "scale": "fp32",
+      "v": "*bf16"
+    },
+    "constants": {
+      "BK": 128,
+      "BT": 128,
+      "BV": 128,
+      "H": 8,
+      "Hg": 8,
+      "IS_VARLEN": true,
+      "K": 128,
+      "USE_G": true,
+      "V": 128
+    }
+  }
+}

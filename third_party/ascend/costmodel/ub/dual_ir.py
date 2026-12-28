@@ -5,7 +5,7 @@ import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 
-from . import preplan, subblock
+from . import entry_cv, entry_multibuffer, entry_vf, preplan, subblock
 from .adapter import AdapterModel, _SHAPE, cv_key
 from .memory_planner import plan_lite
 from .model_types import LifeInterval, MemoryEntry, UnsupportedModelError
@@ -629,46 +629,6 @@ class _Schedule:
             size, alignment = next(iter(matches))
             self.extra.append(replace(bank, size=size, alignment=alignment))
 
-    def apply(self, scope, entries, requested, reserve_vf):
-        _, ub, preload, _ = requested
-        lifetime = (LifeInterval(0, max(e.lifetimes[0].end for e in scope.entries)), )
-        result = []
-        for entry in entries:
-            if entry.entry_id in self.single:
-                copies = max(ub, 2 if preload else 1) if entry.entry_id in self.static_loads else 1
-                entry = replace(entry, fixed_count=copies, lifetimes=lifetime, origin="collapsed_cv_bank")
-            if entry.entry_id in self.resized:
-                copies, group = self.resized[entry.entry_id]
-                intervals = [e.lifetimes[0] for e in scope.entries if e.entry_id in group]
-                union = LifeInterval(min(i.start for i in intervals), max(i.end for i in intervals))
-                entry = replace(entry, fixed_count=copies, lifetimes=(union, ), origin="vector_select")
-            if entry.entry_id in self.tile_sizes:
-                entry = replace(entry, size_bytes=self.tile_sizes[entry.entry_id], origin="subblock_" + entry.origin)
-            result.append(entry)
-        for index, bank in enumerate(self.extra):
-            origin = "alternate_cross" if bank.axis == 2 else "alternate_vector"
-            result.append(
-                MemoryEntry(f"cv_bank_{index}", bank.size, lifetime, bank.alignment, multiplicity_kind="fixed",
-                            fixed_count=bank.copies, origin=origin))
-        scratch = dict(self.scratch)
-        if self.static_live and not self.tile_sizes and not reserve_vf:
-            live, exchange = self.static_live
-            dma = sum(e.size_bytes * (ub - 1) for e in scope.entries if scope.access[e.entry_id].dma and (
-                scope.access[e.entry_id].marked or e.entry_id in self.static_stores))
-            # The two pipelines can share the same transfer reservation.
-            scratch = {"static_tensor_live": live, "static_transfer": max(dma, exchange if preload else 0)}
-            result = []
-        elif preload:
-            scratch["static_prefetch"] = self.static_prefetch
-        if reserve_vf:
-            scratch["vf_fanout"] = self.vf_reserve
-        for name, size in scratch.items():
-            if size:
-                result.append(
-                    MemoryEntry(name, size, lifetime, scope.alignment, multiplicity_kind="fixed", fixed_count=1,
-                                origin=name))
-        return tuple(result)
-
 
 def _tiled_narrow_stores(header, body):
     """Prove a forward contiguous row traversal before allowing a narrower write."""
@@ -878,180 +838,45 @@ class _Scope:
         return True
 
     def project(self, source, requested, mixed, schedule=None):
-        old_cv, old_ub, old_pre, old_vf = source
-        cv, ub, pre, vf = requested
-        # A vector-only kernel has no CV schedule to rebuild.
+        """Project one scope, preserving the order of interacting feature rules."""
+        old_cv, _, _, old_vf = source
+        cv, _, pre, vf = requested
         active = mixed and cv[0]
-        if mixed and cv[0] != old_cv[0] and schedule is None:
-            raise UnsupportedModelError("cv_route_dependency")
-        if active and not schedule and cv[-1] != old_cv[-1]:
-            raise UnsupportedModelError("outer_loop_schedule")
-        if active and not schedule and cv[3] != old_cv[3]:
-            raise UnsupportedModelError("gm_staging_dependency")
-        change_vec = active and not schedule and cv[1] != old_cv[1]
-        change_cross = active and not schedule and cv[2] != old_cv[2]
-        if change_vec and (not self.selects or set(self.selects) != self.banks
-                           or any(len(g) != old_cv[1] for g in self.groups)):
-            raise UnsupportedModelError("vector_slot_mapping")
-        if change_cross and (not self.cross or any(a.coupled and k not in self.cross for k, a in self.access.items())):
-            raise UnsupportedModelError("cross_slot_mapping")
-        fuse = vf != old_vf and self.has_vf
-        # In this regbase pipeline AllOp bypasses the fusion pass. It does
-        # not mean two existing VFs may be merged indiscriminately.
-        reserve_vf = False
-        if fuse and (vf != "ub-aware-op" or old_vf != "max-parallel" or not self.hidden or self.unresolved_vf):
-            if (not schedule or schedule.vf_reserve is None or old_vf != "max-parallel"
-                    or vf not in ("ub-aware-op", "all-op")):
-                raise UnsupportedModelError("vf_partition_unknown")
-            reserve_vf = True
-            fuse = False
-
-        removed = set()
-        projected = []
-        # Static coupled pipelines with a UB->L1 transfer already have
-        # transport buffers. Require a local preload mark to double them.
+        changes = entry_cv.changes(self, old_cv, cv, mixed, schedule)
+        hidden, reserve_vf = entry_vf.partition(self, old_vf, vf, schedule)
+        # Static coupled exchanges already own transport storage. Only
+        # explicitly marked local loads can consume additional prefetch space.
         local_only = mixed and not old_cv[0] and self.to_l1 and self.has_exchange
         effective_preload = False
-        for entry in self.entries:
-            name = entry.entry_id
-            facts = self.access[name]
-            count = entry.fixed_count
-            interval, = entry.lifetimes
-            origin = "observed"
-            if schedule and name in schedule.replaced:
+        projected, removed = [], set()
+        for original in self.entries:
+            name = original.entry_id
+            # Resolve ownership before eliminating private VF intermediates.
+            entry = entry_cv.project(self, original, old_cv, cv, changes, schedule)
+            if entry is None or name in hidden:
                 removed.add(name)
                 continue
-            if change_vec and name in self.selects:
-                group = self.selects[name]
-                if name != min(group):
-                    removed.add(name)
-                    continue
-                members = [e.lifetimes[0] for e in self.entries if e.entry_id in group]
-                interval = LifeInterval(min(i.start for i in members), max(i.end for i in members))
-                count, origin = cv[1], "vector_select"
-            elif change_cross and name in self.cross:
-                if count != old_cv[2] or entry.alias_group:
-                    raise UnsupportedModelError("cross_slot_multiplicity")
-                count, origin = cv[2], "cross_slot"
-            if fuse and name in self.hidden:
-                removed.add(name)
-                continue
-            # The same destination may serve the pipeline, DMA and prefetch.
-            # A selected bank is already materialized. Do not replicate it.
-            if not facts.coupled and name not in self.banks:
-                preloadable = (not self.standalone_vector and "load" in facts.dma
-                               and (not local_only or facts.preload_local)
-                               and not (facts.after_exchange and not facts.preload_local and not old_cv[0]
-                                        and not self.groups and not self.cross_groups)
-                               and not (schedule and schedule.pipeline_loads and name not in schedule.tile_sizes))
-                preload = not active and pre and preloadable
-                effective_preload |= preload
-                old_preload = not (mixed and old_cv[0]) and old_pre and preloadable
-                static_store = schedule and name in schedule.static_stores
-                # A rebuilt static row tile does not inherit the dynamic
-                # pipeline's extra DMA bank, even if num_stages is unchanged.
-                reset_dma = (schedule and name in schedule.tile_sizes and old_cv[0] and not active
-                             and facts.dma == {"load"} and facts.marked and not facts.protected
-                             and not entry.alias_group and count == 2 and old_ub == 1)
-                if (name in self.scope_returns and facts.preload_local and old_pre and not pre and not active
-                        and not old_cv[0] and count > 1 and not entry.alias_group and not facts.protected):
-                    count -= 1
-                    origin = "scope_return"
-                release_load = (active and old_cv[0] and not self.explicit_pipeline_copies and ub == 1 and self.cross
-                                and facts.marked and facts.dma == {"load"} and count == 2 and schedule
-                                and ((not self.banks and schedule.extra) or
-                                     (schedule.binding == "split" and self.cross_groups and len(self.to_l1) > 1))
-                                and not facts.protected and not entry.alias_group)
-                if ub != old_ub or preload != old_preload or static_store or reset_dma or release_load:
-                    if facts.marked and not facts.dma and ub != old_ub:
-                        if name not in self.scope_returns:
-                            raise UnsupportedModelError("unclassified_multibuffer")
-                        origin = "scope_return"
-                    if facts.dma:
-                        # Pipeline DMA may already have the target count
-                        # even when automatic buffering was disabled.
-                        realized = mixed and old_cv[0] and self.cross and count == ub
-                        if facts.marked and not (realized or reset_dma
-                                                 or release_load) and count not in (1, old_ub, 2 if old_preload else 1):
-                            raise UnsupportedModelError("unclassified_multiplicity")
-                        eligible = facts.marked or (facts.loop and old_ub == 1) or static_store
-                        if mixed and not schedule and name in self.carried_stores:
-                            eligible = False
-                        count = max(ub if eligible else 1, 2 if preload else 1)
-                        if active and self.cross and facts.marked and not release_load:
-                            # An explicit pipeline copy can survive disabling
-                            # the automatic multi-buffer pass.
-                            count = max(count, entry.fixed_count)
-                        origin = "dma" if not preload else "preload"
-                # Keep the same non-stalling DMA reservation for a realized
-                # pipeline buffer even when the automatic setting is unchanged.
-                if (self.cross or self.to_l1) and facts.marked and facts.dma and origin == "observed":
-                    origin = "dma"
-                if name in self.to_l1:
-                    origin = "ub_to_l1"
-            transfer = origin == "ub_to_l1" or ((self.cross or self.to_l1) and facts.marked
-                                                and origin in ("dma", "preload"))
-            if facts.loop and (transfer or (count > 1 and origin != "observed")):
-                start, end = facts.loop
-                interval = LifeInterval(min(start, interval.start), max(end, interval.end))
-            if active and old_cv[0] and self.cross and facts.pipeline_alias:
-                entry = replace(entry, alias_group=facts.pipeline_alias)
-            projected.append(replace(entry, lifetimes=(interval, ), fixed_count=count, origin=origin))
+            # The remaining physical destinations determine DMA multiplicity.
+            entry, preload = entry_multibuffer.project(self, entry, source, requested, mixed, schedule, local_only)
+            effective_preload |= preload
+            # Reuse the baseline pipeline alias only when both routes are dynamic.
+            if active and old_cv[0] and self.cross and self.access[name].pipeline_alias:
+                entry = replace(entry, alias_group=self.access[name].pipeline_alias)
+            projected.append(entry)
+
         if schedule:
-            projected = schedule.apply(self, projected, requested, reserve_vf)
+            projected = entry_cv.apply_schedule(schedule, self, projected, requested, reserve_vf)
+        # A different partition or schedule invalidates old wide-to-narrow edges.
         if self.narrowing and not active and not schedule and vf == old_vf:
-            by_id = {e.entry_id: e for e in projected}
-            for a, b in self.narrowing:
-                left, right = by_id[a], by_id[b]
-                chain = [e for e in projected if left.alias_group and e.alias_group == left.alias_group]
-                if (left.fixed_count == right.fixed_count == 1 and not right.alias_group
-                        and all(e.fixed_count == 1 and e.lifetimes[0].end <= left.lifetimes[0].end
-                                for e in chain) and left.size_bytes == 2 * right.size_bytes
-                        and left.lifetimes[0].end == right.lifetimes[0].start):
-                    group = left.alias_group or a
-                    by_id[a] = replace(left, alias_group=group)
-                    by_id[b] = replace(right, size_bytes=left.size_bytes, alias_group=group, origin="vf_narrow_store")
-            projected = tuple(by_id.values())
+            projected = entry_vf.narrow_stores(projected, self.narrowing)
+        # A static one-shot exchange can share a VF input only without live prefetch.
         if (self.reuse_exchange and mixed and not active and not old_cv[0] and not schedule
                 and (not pre or (local_only and not effective_preload))):
             projected = self._consume_exchange(projected)
         return tuple(projected), tuple(sorted(removed))
 
     def _consume_exchange(self, entries):
-        # A static one-shot producer/consumer handoff can become the head
-        # of a local VF storage chain. Never rebind a rotating exchange,
-        # a DMA destination or the middle of an existing chain.
-        if self.groups or self.cross_groups or not self.name.endswith("_mix_aiv"):
-            return entries
-        by_id = {e.entry_id: e for e in entries}
-        for e in entries:
-            f = self.access[e.entry_id]
-            if (not f.coupled or f.marked or f.protected or f.dma or e.alias_group or e.fixed_count != 1
-                    or len(f.uses) != 1 or f.vf != [(min(f.uses), "read")]):
-                continue
-            point = min(f.uses)
-            outputs = []
-            for site, name in f.vf_targets:
-                if site != point or name not in by_id:
-                    continue
-                item = by_id[name]
-                out = self.access[item.entry_id]
-                if (not out.dma and not out.coupled and not out.protected and not out.marked and out.loop == f.loop
-                        and item.fixed_count == 1 and item.size_bytes == e.size_bytes and (point, "write") in out.vf
-                        and min(out.uses) == point and not out.pipeline_alias
-                        and item.alias_group in (None, item.entry_id)):
-                    outputs.append(item)
-            if len(outputs) != 1:
-                continue
-            target, = outputs
-            key = target.entry_id
-            peers = [other for other in by_id.values() if other.alias_group == key]
-            if any(self.access[p.entry_id].coupled or self.access[p.entry_id].dma or self.access[p.entry_id].protected
-                   or p.fixed_count != 1 for p in peers):
-                continue
-            by_id[e.entry_id] = replace(e, alias_group=key)
-            by_id[key] = replace(target, alias_group=key, origin="exchange_consumer")
-        return tuple(by_id.values())
+        return entry_vf.consume_exchange(self, entries)
 
 
 class _Baseline:

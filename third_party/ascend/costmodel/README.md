@@ -4,6 +4,20 @@ The TTIR model estimates candidate kernel time. A5 automatic overflow rescue use
 [paired TTAdapter and pre-PlanMemory HIVM estimates](A5_TTADAPTER_UB_RESCUE.md). The original
 [PlanComputeBlock model](ub/README.md) remains available for separate analysis.
 
+## A5 UB rescue demo
+
+The [offline demo](demo/README.md) shares the runtime UB screening path. It
+compiles one original configuration, freezes the predictions after an
+overflow and checks a sample of candidates against independent A5 compiler
+results. See the guide for the required operator repositories, compiler
+environment, CSV fields and the distinction between compilation and benchmarking.
+
+```bash
+# From the Triton-Ascend repository root
+bash third_party/ascend/costmodel/demo/run.sh --list
+bash third_party/ascend/costmodel/demo/run.sh --case P09
+```
+
 ## TTIR performance
 
 Use a Triton-Ascend build with `TRITON_ASCEND_ENABLE_COSTMODEL_INPROC=ON`. You can pass the options used by the compiler alongside existing argument bindings and a hardware configuration:
