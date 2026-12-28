@@ -189,22 +189,18 @@ def _unique_trials(pool, results, adapter, aliases):
     return trials
 
 
-def _run_tiling(tuner, args, launch, base, failures, group_id, adapter, summary):
-    from ..ub_capture import trial_scope
-    from .costmodel_runtime import _materialize_costmodel_input, score_rescue_configs, select_costmodel_configs
-
-    policy = tuner.costmodel_options or {}
-    results, scores, keys = {}, {}, {}
+def project_pool(base, failures, group_id, adapter, summary, materialize, *, use_ub=True, verify_vector=False):
+    """Shared UB-only stage for the tuner and offline demo. No scoring or candidate compilation."""
+    results = {}
     capacities = {f.capacity for f in failures}
     capacity = next(iter(capacities)) if len(capacities) == 1 else None
     seed = {}
 
-    def lower(options, base=base):
+    def lower(options):
         summary["adapter_calls"] += 1
         started = time.perf_counter()
         try:
-            text, active = _materialize_costmodel_input(tuner.fn, _candidate(base, options), tuner.nargs, launch,
-                                                        adapter_only=True, ttir_cache=seed)
+            text, active = materialize(options, seed)
         except Exception as error:
             summary["adapter_failures"] += 1
             summary["adapter_error_" + type(error).__name__] += 1
@@ -216,7 +212,6 @@ def _run_tiling(tuner, args, launch, base, failures, group_id, adapter, summary)
         return text, active
 
     started = time.perf_counter()
-    use_ub = policy.get("enable_ub", True)
 
     def projections():
         if not use_ub:
@@ -226,7 +221,7 @@ def _run_tiling(tuner, args, launch, base, failures, group_id, adapter, summary)
             return
         with ExitStack() as stack:
             seed["stack"] = stack
-            yield from adapter.predict(failures, lower=lower, verify_vector=_can_share_vector(tuner, base, adapter))
+            yield from adapter.predict(failures, lower=lower, verify_vector=verify_vector)
         summary["ttir_cache_hits"] += seed.get("hits", 0)
 
     rows = projections()
@@ -284,6 +279,23 @@ def _run_tiling(tuner, args, launch, base, failures, group_id, adapter, summary)
     summary["shared_trials"] += len(aliases)
     summary["unique_trials"] += len(candidates)
     summary["expansion_seconds"] += time.perf_counter() - started
+    return candidates, results, aliases
+
+
+def _run_tiling(tuner, args, launch, base, failures, group_id, adapter, summary):
+    from ..ub_capture import trial_scope
+    from .costmodel_runtime import _materialize_costmodel_input, score_rescue_configs, select_costmodel_configs
+
+    policy = tuner.costmodel_options or {}
+    use_ub = policy.get("enable_ub", True)
+    scores, keys = {}, {}
+
+    def materialize(options, seed):
+        return _materialize_costmodel_input(tuner.fn, _candidate(base, options), tuner.nargs, launch, adapter_only=True,
+                                            ttir_cache=seed)
+
+    candidates, results, aliases = project_pool(base, failures, group_id, adapter, summary, materialize, use_ub=use_ub,
+                                                verify_vector=use_ub and _can_share_vector(tuner, base, adapter))
     started = time.perf_counter()
     if candidates and policy.get("enable_perf", True):
         scores, keys = score_rescue_configs(tuner.fn, base, tuner.nargs, launch, candidates, policy, summary,
